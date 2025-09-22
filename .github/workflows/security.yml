@@ -1,0 +1,75 @@
+name: SBOM + OSV to DefectDojo (self-hosted)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  security:
+    runs-on: [self-hosted]   # your EC2 runner
+    permissions:
+      contents: read
+    env:
+      PRODUCT_NAME: Important Application          # existing product name or create via first import
+      ENGAGEMENT_NAME: CI/CD
+      SOURCE_TITLE: SBOM (source)
+      OSV_TITLE: OSV (lockfile)
+      DDJ_URL: ${{ secrets.DEFECTDOJO_URL }}
+      DDJ_TOKEN: ${{ secrets.DEFECTDOJO_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Syft for CycloneDX SBOM (inventory only)
+      - name: Install Syft
+        run: |
+          mkdir -p "$PWD/bin"; echo "$PWD/bin" >> "$GITHUB_PATH"
+          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh \
+            | sh -s -- -b "$PWD/bin"
+
+      - name: Generate CycloneDX SBOM (source)
+        run: syft dir:. -o cyclonedx-json > sbom-source.cdx.json
+
+      # OSV-Scanner via official Action → SARIF (findings)
+      - name: OSV-Scanner (SARIF)
+        id: osv
+        uses: google/osv-scanner-action/osv-scanner-action@v2.2.2
+        with:
+          scan-args: |
+            --lockfile=package-lock.json
+            --format sarif
+            --output osv-results.sarif
+        continue-on-error: true
+
+      - name: Mark OSV artifact presence
+        id: mark
+        run: |
+          if [ -s osv-results.sarif ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "present=false" >> "$GITHUB_OUTPUT"; fi
+
+       # Writes a tiny upload.sh helper that posts scan files to DefectDojo: it reimports (updates) an existing Test if found, otherwise seeds it once via import-scan (auto-creating product/engagement), then fails the job on non-2xx.
+       # Only temporary
+      - name: Create uploader
+        run: |
+          cat > upload.sh <<'EOS'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          url="${DDJ_URL}"; token="${DDJ_TOKEN}"
+          product="$1"; engagement="$2"; title="$3"; file="$4"; type="$5"
+          [[ "$type" == "CycloneDX" || "$type" == "CycloneDX Scan" ]] && type="CycloneDX Scan"
+          b="$(mktemp)"; post(){ h=$(curl --fail-with-body -sS -o "$b" -w "%{http_code}" -X POST "$url$1" -H "Authorization: Token $token" -F "scan_type=$type" -F "file=@$file" "$@") || true; echo "$h"; }
+          h=$(post /api/v2/reimport-scan/ -F product_name="$product" -F engagement_name="$engagement" -F test_title="$title" -F active=true -F verified=false -F scan_date="$(date -u +%F)")
+          if [[ "$h" =~ ^2 ]]; then echo "Reimport OK ($h): $(cat "$b")"; exit 0; fi
+          echo "Reimport $h: $(cat "$b") — seeding via import-scan"
+          h=$(post /api/v2/import-scan/ -F product_name="$product" -F product_type_name="Research and Development" -F engagement_name="$engagement" -F engagement_type="CI/CD" -F test_title="$title" -F environment="Development" -F auto_create_context=true -F active=true -F verified=false -F minimum_severity=Info -F close_old_findings=false -F scan_date="$(date -u +%F)")
+          echo "Import $h: $(cat "$b")"; [[ "$h" =~ ^2 ]] || exit 1
+          EOS
+          chmod +x upload.sh
+
+      - name: Upload SBOM (CycloneDX Scan) to Dojo
+        run: ./upload.sh "$PRODUCT_NAME" "$ENGAGEMENT_NAME" "$SOURCE_TITLE" sbom-source.cdx.json "CycloneDX Scan"
+
+      - name: Upload OSV SARIF to Dojo
+        if: steps.mark.outputs.present == 'true'
+        run: |
+          ./upload.sh "$PRODUCT_NAME" "$ENGAGEMENT_NAME" "$OSV_TITLE" osv-results.sarif "SARIF" \
+          || ./upload.sh "$PRODUCT_NAME" "$ENGAGEMENT_NAME" "$OSV_TITLE" osv-results.sarif "Sarif"
